@@ -139,6 +139,9 @@ def _channel_layout(fmt: str) -> str:
     return "rgb"
 
 
+STORED_CHANNELS = {"rgb": [0, 1, 2], "rg": [0, 1], "r": [0], "a": [3]}   # what each layout keeps in the DDS
+
+
 def _can_hold_alpha(fmt: str) -> bool:
     return fmt.startswith(("BC1", "BC2", "BC3", "BC7", "R8G8B8A8", "B8G8R8A8",
                            "A8_", "B5G5R5A1", "B4G4R4A4"))
@@ -168,8 +171,20 @@ def color_fix(upscaled: np.ndarray, source: np.ndarray, reference_scale: float =
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
-def upscale_tileable(rgb: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int,
-                     fix_colors: bool = True) -> np.ndarray:
+def color_fix_tileable(upscaled: np.ndarray, source: np.ndarray, factor: int, wrap: bool = True) -> np.ndarray:
+    """color_fix() for a whole texture. With wrap=True the edges are corrected as if the texture
+    repeats, the same way the upscaling itself is padded, so tiling textures stay seamless."""
+    sh, sw = source.shape[:2]
+    p = min(ceil(2 / COLOR_FIX_SCALE), sh // 2, sw // 2) if wrap else 0   # two reference pixels of context
+    if p == 0:
+        return color_fix(upscaled, source)
+    q = p * factor
+    fixed = color_fix(np.pad(upscaled, ((q, q), (q, q), (0, 0)), mode="wrap"),
+                      np.pad(source, ((p, p), (p, p), (0, 0)), mode="wrap"))
+    return np.ascontiguousarray(fixed[q:q + sh * factor, q:q + sw * factor])
+
+
+def upscale_tileable(rgb: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int) -> np.ndarray:
     """Upscale with wrap-around padding so tiling textures get no seams at the edges."""
     h, w = rgb.shape[:2]
     p = max(0, min(pad, h // 2, w // 2))
@@ -178,17 +193,13 @@ def upscale_tileable(rgb: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: 
     full = ((w + 2 * p) * factor, (h + 2 * p) * factor)
     if out.size != full:
         out = out.resize(full, LANCZOS)
-    out = np.asarray(out)
-    if fix_colors:
-        out = color_fix(out, src)   # on the padded image, so the edges are corrected like the middle
     q = p * factor
-    return np.ascontiguousarray(out[q:q + h * factor, q:q + w * factor])
+    return np.ascontiguousarray(np.asarray(out)[q:q + h * factor, q:q + w * factor])
 
 
-def upscale_gray(channel: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int,
-                 fix_colors: bool = True) -> np.ndarray:
+def upscale_gray(channel: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int) -> np.ndarray:
     rgb = np.repeat(channel[..., None], 3, axis=2)
-    up = upscale_tileable(rgb, upscale_fn, name, factor, pad, fix_colors)
+    up = upscale_tileable(rgb, upscale_fn, name, factor, pad)
     return np.round(up.astype(np.float32).mean(axis=2)).astype(np.uint8)
 
 
@@ -216,6 +227,17 @@ def renormalize(rgb: np.ndarray, model_space: bool = False) -> np.ndarray:
     return np.clip(np.round((v + 1.0) * 127.5), 0, 255).astype(np.uint8)
 
 
+def clamp_xy(rgb: np.ndarray) -> np.ndarray:
+    """Two-channel (BC5) normal maps store only x and y: pull any (x, y) outside the unit circle back
+    onto it, leave everything else exactly as it is, and rebuild z (blue) from them."""
+    v = rgb.astype(np.float32) / 127.5 - 1.0
+    xy = v[..., :2]
+    length = np.sqrt((xy ** 2).sum(-1, keepdims=True))
+    xy = np.where(length > 1.0, xy / np.maximum(length, 1e-6), xy)
+    z = np.sqrt(np.clip(1.0 - (xy ** 2).sum(-1), 0.0, 1.0))[..., None]
+    return np.clip(np.round((np.concatenate([xy, z], -1) + 1.0) * 127.5), 0, 255).astype(np.uint8)
+
+
 def _preview(rgba: np.ndarray) -> Image.Image:
     img = Image.fromarray(np.ascontiguousarray(rgba[..., :3]), "RGB")
     img.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE), LANCZOS)
@@ -234,33 +256,44 @@ def upscale_pixels(rgba: np.ndarray, plan: Plan, s: Settings, upscale_fn: Upscal
     h, w = rgb.shape[:2]
     H, W = h * factor, w * factor
     has_alpha = layout == "a" or (_can_hold_alpha(fmt) and int(alpha.min()) < 255)
+    normal = plan.kind == "normal" and layout in ("rgb", "rg")
 
     if layout == "a":
         color = np.zeros((H, W, 3), np.uint8)
-    elif plan.kind == "normal" and layout in ("rgb", "rg"):
+    elif normal:
         src = rebuild_z(rgb) if layout == "rg" else rgb
-        color = upscale_tileable(src, upscale_fn, name, factor, s.pad, s.color_fix)
-        if s.renormalize:
+        color = upscale_tileable(src, upscale_fn, name, factor, s.pad)
+        if s.renormalize and layout == "rgb":
             color = renormalize(color, model_space=plan.path.stem.lower().endswith("_msn"))
     elif layout == "r":
-        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad, s.color_fix)
+        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad)
         color = np.dstack([r, np.zeros_like(r), np.zeros_like(r)])
     elif layout == "rg" and s.separate_channels:
-        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad, s.color_fix)
-        g = upscale_gray(rgb[..., 1], upscale_fn, name, factor, s.pad, s.color_fix)
+        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad)
+        g = upscale_gray(rgb[..., 1], upscale_fn, name, factor, s.pad)
         color = np.dstack([r, g, np.zeros_like(r)])
     else:
-        color = upscale_tileable(rgb, upscale_fn, name, factor, s.pad, s.color_fix)
+        color = upscale_tileable(rgb, upscale_fn, name, factor, s.pad)
 
     if has_alpha:
         if s.alpha_mode == "model":
-            a = upscale_gray(alpha, upscale_fn, name, factor, s.pad, s.color_fix)
+            a = upscale_gray(alpha, upscale_fn, name, factor, s.pad)
         else:
             a = np.asarray(Image.fromarray(np.ascontiguousarray(alpha), "L").resize((W, H), LANCZOS))
     else:
         a = np.full((H, W), 255, np.uint8)
 
-    return np.dstack([color, a]).astype(np.uint8), has_alpha
+    out = np.dstack([color, a]).astype(np.uint8)
+
+    # Last step for every texture: match the original's colours in every channel that gets stored,
+    # so nothing done above (model, renormalizing, alpha) can leave a tint behind.
+    if s.color_fix:
+        stored = STORED_CHANNELS[layout] + ([3] if has_alpha and layout != "a" else [])
+        out[..., stored] = color_fix_tileable(out[..., stored], rgba[..., stored], factor, wrap=s.pad > 0)
+
+    if normal and layout == "rg" and s.renormalize:
+        out[..., :3] = clamp_xy(out[..., :3])
+    return out, has_alpha
 
 
 def process_file(plan: Plan, s: Settings, texconv_path: str, upscale_fn: UpscaleFn,

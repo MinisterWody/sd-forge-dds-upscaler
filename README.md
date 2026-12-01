@@ -26,8 +26,10 @@ It adds a **DDS Upscaler** tab, laid out like *Extras → Batch from Directory*:
 - Each type can use a **different upscaler model**.
 - **Keeps the original colours.** Many models (4x-UltraSharp, for example) shift the tint or brightness a
   little. That's wrong for diffuse maps and worse for normal and specular maps, because the colours are
-  data. The extension measures the shift against the original and removes it, keeping the detail the
-  model added. Untick **Upscale → Keep original colors** to get the raw model output.
+  data. With **Keep original colors** ticked (on by default), every texture comes out with the original's
+  tint. The extension measures the shift against the original and removes it, keeping the detail the
+  model added. It's the last step for every texture type, in every channel that gets saved, including
+  alpha. Untick it to get the raw model output.
 - **No seams on tiling textures.** Edges wrap around while upscaling.
 - **Max texture size.** For example, 2048 → 4096, while files that are already 4096 are skipped.
 - **Resumable.** Files that already exist in the output folder are skipped, so you can stop and continue later.

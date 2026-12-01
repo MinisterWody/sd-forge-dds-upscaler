@@ -149,33 +149,64 @@ def test_wrap_padding_is_used_and_cropped():
     assert (out[::2, ::2] == rgb).all()
 
 
-def test_color_fix_removes_model_tint_but_keeps_detail():
-    def tinting_model(img, name, factor):   # sharp upscale that also shifts colour, like some GAN models
-        up = np.asarray(img.resize((img.width * factor, img.height * factor), Image.NEAREST)).astype(np.int16)
-        return Image.fromarray(np.clip(up + (25, 0, -20), 0, 255).astype(np.uint8), "RGB")
+def tinting_model(img, name, factor):
+    """A sharp upscaler that also shifts colour and contrast, like some GAN models do."""
+    up = np.asarray(img.resize((img.width * factor, img.height * factor), Image.NEAREST)).astype(np.float32)
+    return Image.fromarray(np.clip(up * (0.92, 1.0, 1.05) + (22, 6, -14), 0, 255).astype(np.uint8), "RGB")
 
+
+def test_color_fix_removes_model_tint_but_keeps_detail():
     y, x = np.mgrid[0:64, 0:64]
     src = np.stack([60 + 40 * np.sin(x / 3.0), 120 + 50 * np.cos(y / 4.0), 140 + 30 * np.sin((x + y) / 5.0)], -1)
     src = np.round(src).astype(np.uint8)
-    plain = upscaled = None
-    for fix in (False, True):
-        out = pipeline.upscale_tileable(src, tinting_model, "m", 2, pad=8, fix_colors=fix)
-        shift = out.reshape(-1, 3).mean(0) - src.reshape(-1, 3).mean(0)
-        if fix:
-            upscaled = out
-            assert np.abs(shift).max() < 1.0, shift            # tint gone
-        else:
-            plain = out
-            assert shift[0] > 20 and shift[2] < -15, shift     # the fake model really tints
+    plain = pipeline.upscale_tileable(src, tinting_model, "m", 2, pad=8)
+    fixed = pipeline.color_fix_tileable(plain, src, 2)
+    mean = lambda im: im.reshape(-1, 3).astype(np.float64).mean(0)  # noqa: E731
+    assert (np.abs(mean(plain) - mean(src)) > 5).any()                     # the fake model really tints
+    assert np.abs(mean(fixed) - mean(src)).max() < 0.5, mean(fixed) - mean(src)
     # detail kept: the fixed result still follows the model's pixel-level structure
-    a = upscaled.astype(np.float32) - upscaled.mean((0, 1))
+    a = fixed.astype(np.float32) - fixed.mean((0, 1))
     b = plain.astype(np.float32) - plain.mean((0, 1))
-    corr = (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum())
-    assert corr > 0.97, corr
-    # an already-faithful model is left (almost) untouched
-    faithful = pipeline.upscale_tileable(src, lambda im, n, f: im.resize((im.width * f, im.height * f), Image.NEAREST),
-                                         "m", 2, pad=8, fix_colors=True)
-    assert np.abs(faithful.astype(int) - np.repeat(np.repeat(src, 2, 0), 2, 1).astype(int)).mean() < 2.0
+    assert (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum()) > 0.97
+    # a model that doesn't drift is left exactly as it is
+    nearest = np.repeat(np.repeat(src, 2, 0), 2, 1)
+    assert np.abs(pipeline.color_fix_tileable(nearest, src, 2).astype(int) - nearest.astype(int)).max() <= 1
+
+
+def test_clamp_xy_only_touches_out_of_range_normals():
+    inside = np.array([[[128, 200, 0], [60, 128, 0]]], np.uint8)
+    out = pipeline.clamp_xy(inside)
+    assert (out[..., :2] == inside[..., :2]).all()                       # stored x/y unchanged
+    outside = pipeline.clamp_xy(np.array([[[250, 250, 0]]], np.uint8)).astype(np.float32) / 127.5 - 1
+    assert abs(np.hypot(outside[0, 0, 0], outside[0, 0, 1]) - 1) < 0.02  # pulled back onto the circle
+
+
+def test_every_texture_keeps_its_original_tint(tmp_path, texconv):
+    """With a tinting model, every texture type and format must still come out with the original colours."""
+    tc, _ = texconv
+    tex = make_tree(tmp_path)
+
+    def channel_means(path):
+        info, px = read_dds_pixels(path)
+        keep = {"rg": [0, 1]}.get("rg" if info.format.startswith("BC5") else "", [0, 1, 2, 3])
+        return px[..., keep].reshape(-1, len(keep)).astype(np.float64).mean(0)
+
+    for fix in (True, False):
+        out_root = tmp_path / f"out_{fix}"
+        s = pipeline.Settings(out_root=out_root, color_fix=fix, upscaler_color="m", upscaler_normal="m",
+                              upscaler_specular="m")
+        plans = [pipeline.plan_file(f, tex, s) for f in pipeline.find_textures(tex, out_root)]
+        worst = {}
+        for plan in plans:
+            if plan.skip_reason:
+                continue
+            assert pipeline.process_file(plan, s, tc, tinting_model).status == "done"
+            worst[plan.rel.as_posix()] = np.abs(channel_means(plan.out_path) - channel_means(plan.path)).max()
+        assert len(worst) == 5
+        if fix:
+            assert max(worst.values()) < 1.5, worst          # all five: diffuse, normal x2, specular, alpha
+        else:
+            assert max(worst.values()) > 5, worst            # without the fix the tint is really there
 
 
 # --------------------------------------------------------------------------- end to end

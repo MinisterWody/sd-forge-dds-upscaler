@@ -348,8 +348,14 @@ def on_ui_tabs():
                                                 placeholder="Leave blank to save to '<input directory>_upscaled'. Subfolders are kept.")
                         with FormRow():
                             show_results = gr.Checkbox(label="Show result images", value=True, elem_id=f"{TAB_ID}_show_results")
-                            skip_existing = gr.Checkbox(label="Skip textures already in the output directory", value=True,
-                                                        elem_id=f"{TAB_ID}_skip_existing")
+                            skip_existing = gr.Checkbox(label="Skip already upscaled", value=True,
+                                                        elem_id=f"{TAB_ID}_skip_existing",
+                                                        tooltip="Textures that already exist in the output directory are left alone, "
+                                                                "so a stopped batch can carry on where it left off.")
+                            color_fix = gr.Checkbox(label="Keep original colors", value=True, elem_id=f"{TAB_ID}_color_fix",
+                                                    tooltip="Every texture comes out with the original's tint and brightness, "
+                                                            "whatever the upscaler does to colors (e.g. 4x-UltraSharp). "
+                                                            "Applies to all texture types and channels; the model's detail is kept.")
 
                 with gr.Row():
                     with gr.Accordion("Upscale", open=True, elem_id=f"{TAB_ID}_upscale"):
@@ -360,9 +366,6 @@ def on_ui_tabs():
                         with FormRow():
                             alpha_mode = gr.Radio(label="Alpha channel", choices=["Lanczos", "Upscaler model"], value="Lanczos",
                                                   elem_id=f"{TAB_ID}_alpha_mode")
-                            color_fix = gr.Checkbox(label="Keep original colors", value=True, elem_id=f"{TAB_ID}_color_fix",
-                                                    tooltip="Undo the tint/brightness shift some models add (e.g. 4x-UltraSharp) "
-                                                            "by matching the original's colors. The model's detail is kept.")
 
                 for kind, title in TEXTURE_TYPES:
                     with gr.Row():
