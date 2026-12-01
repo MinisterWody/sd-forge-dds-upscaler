@@ -1,4 +1,9 @@
-"""DDS Upscaler tab for Stable Diffusion WebUI Forge (also works in AUTOMATIC1111)."""
+"""DDS Upscaler tab for Stable Diffusion WebUI Forge (also works in AUTOMATIC1111).
+
+The layout follows Extras > Batch from Directory: the folders sit in a tab on the left with the
+settings in collapsible sections below them, and the Generate-style button, results gallery and
+log are on the right.
+"""
 import html
 import sys
 import threading
@@ -10,7 +15,12 @@ import gradio as gr
 
 from modules import devices, modelloader, script_callbacks, shared, ui_common
 from modules.call_queue import queue_lock
-from modules.ui_components import ToolButton
+from modules.ui_components import FormRow, InputAccordion, ToolButton
+
+try:
+    from modules.ui_components import ResizeHandleRow
+except ImportError:  # older AUTOMATIC1111
+    ResizeHandleRow = gr.Row
 
 EXT_ROOT = Path(__file__).resolve().parent.parent
 if str(EXT_ROOT) not in sys.path:
@@ -25,12 +35,19 @@ MAX_GALLERY = 100
 MAX_LOG_LINES = 300
 MAX_SCAN_ROWS = 1000
 PREFERRED_UPSCALERS = ("4x-UltraSharp", "4x_foolhardy_Remacri", "R-ESRGAN 4x+", "ESRGAN_4x")
-KIND_LABELS = {
-    "Diffuse (_d)": "diffuse",
-    "Normal (_n)": "normal",
-    "Specular (_s)": "specular",
-    "Other": "other",
-}
+TEXTURE_TYPES = (  # kind, section title
+    ("diffuse", "Diffuse maps (_d)"),
+    ("normal", "Normal maps (_n)"),
+    ("specular", "Specular maps (_s)"),
+    ("other", "Other textures"),
+)
+# order of the settings inputs passed to scan() and run()
+SETTING_NAMES = (
+    "skip_existing", "scale", "max_size", "alpha_mode",
+    "diffuse_on", "normal_on", "specular_on", "other_on",
+    "up_diffuse", "up_normal", "up_specular", "up_other",
+    "renormalize", "separate_channels", "pad",
+)
 
 _stop = threading.Event()
 _state_guard = threading.Lock()
@@ -57,7 +74,7 @@ def run_upscaler(image, name, factor):
     for upscaler in shared.sd_upscalers:
         if upscaler.name == name:
             return upscaler.scaler.upscale(image, factor, upscaler.data_path)
-    raise ValueError(f"upscaler '{name}' not found; press the refresh button next to the upscaler lists")
+    raise ValueError(f"upscaler '{name}' not found; press 🔄 next to the upscaler lists")
 
 
 def log(msg):
@@ -90,39 +107,37 @@ def resolve_dirs(input_dir, output_dir):
     return in_root, out_root
 
 
-def build_settings(out_root, skip_existing, scale, max_size, up_color, up_normal, up_spec,
-                   kinds, alpha_mode, separate, renorm, pad):
-    selected = frozenset(KIND_LABELS[k] for k in (kinds or []) if k in KIND_LABELS)
-    if not selected:
-        raise ValueError("Select at least one texture type.")
+def build_settings(out_root, values):
+    v = dict(zip(SETTING_NAMES, values))
+    kinds = frozenset(kind for kind, _ in TEXTURE_TYPES if v[f"{kind}_on"])
+    if not kinds:
+        raise ValueError("Tick at least one texture type.")
     return pipeline.Settings(
         out_root=out_root,
-        scale=int(str(scale).rstrip("x")),
-        max_size=int(max_size),
-        upscaler_color=up_color,
-        upscaler_normal=up_normal,
-        upscaler_specular=up_spec,
-        kinds=selected,
-        alpha_mode="model" if alpha_mode == "Upscaler model" else "lanczos",
-        separate_channels=bool(separate),
-        renormalize=bool(renorm),
-        pad=int(pad),
-        skip_existing=bool(skip_existing),
+        scale=int(str(v["scale"]).rstrip("x")),
+        max_size=int(v["max_size"]),
+        upscaler_color=v["up_diffuse"],
+        upscaler_normal=v["up_normal"],
+        upscaler_specular=v["up_specular"],
+        upscaler_other=v["up_other"],
+        kinds=kinds,
+        alpha_mode="model" if v["alpha_mode"] == "Upscaler model" else "lanczos",
+        separate_channels=bool(v["separate_channels"]),
+        renormalize=bool(v["renormalize"]),
+        pad=int(v["pad"]),
+        skip_existing=bool(v["skip_existing"]),
     )
 
 
 def message_html(text, error=False):
-    color = "var(--error-text-color, #e5484d)" if error else "var(--body-text-color)"
-    return f"<div style='padding:8px;color:{color}'>{esc(text)}</div>"
+    cls = "dds-upscaler-msg dds-upscaler-error" if error else "dds-upscaler-msg"
+    return f"<div class='{cls}'>{esc(text)}</div>"
 
 
 def table_html(headers, rows):
-    head = "".join(f"<th style='text-align:left;padding:2px 8px'>{esc(h)}</th>" for h in headers)
-    body = "".join(
-        "<tr>" + "".join(f"<td style='padding:2px 8px;white-space:nowrap'>{esc(c)}</td>" for c in row) + "</tr>"
-        for row in rows
-    )
-    return (f"<div style='overflow-x:auto;max-width:100%'><table style='border-collapse:collapse;font-size:90%;margin:6px 0'>"
+    head = "".join(f"<th>{esc(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>" for row in rows)
+    return (f"<div class='dds-upscaler-table-wrap'><table class='dds-upscaler-table'>"
             f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>")
 
 
@@ -149,12 +164,10 @@ def plan_all(in_root, settings):
 
 # --------------------------------------------------------------------------- actions
 
-def scan(input_dir, output_dir, skip_existing, scale, max_size, up_color, up_normal, up_spec,
-         kinds, alpha_mode, separate, renorm, pad):
+def scan(input_dir, output_dir, *values):
     try:
         in_root, out_root = resolve_dirs(input_dir, output_dir)
-        settings = build_settings(out_root, skip_existing, scale, max_size, up_color, up_normal, up_spec,
-                                  kinds, alpha_mode, separate, renorm, pad)
+        settings = build_settings(out_root, values)
     except ValueError as e:
         return message_html(e, error=True)
 
@@ -172,7 +185,7 @@ def scan(input_dir, output_dir, skip_existing, scale, max_size, up_color, up_nor
             groups[(p.kind, "unreadable", "")] += 1
 
     parts = [
-        f"<div style='padding:4px 8px'><b>{len(plans)}</b> textures in <code>{esc(in_root)}</code> — "
+        f"<div class='dds-upscaler-msg'><b>{len(plans)}</b> textures in <code>{esc(in_root)}</code> — "
         f"<b>{len(todo)}</b> would be upscaled into <code>{esc(out_root)}</code></div>",
         table_html(["Type", "Format", "Header", "Files"],
                    [(k, f, h, n) for (k, f, h), n in sorted(groups.items())]),
@@ -190,18 +203,16 @@ def scan(input_dir, output_dir, skip_existing, scale, max_size, up_color, up_nor
                      info.mips if info else "", target or f"skip: {p.skip_reason}"))
     parts.append(table_html(["File", "Type", "Format", "Size", "Mips", "Result"], rows))
     if len(plans) > MAX_SCAN_ROWS:
-        parts.append(f"<div style='padding:4px 8px'>… and {len(plans) - MAX_SCAN_ROWS} more</div>")
+        parts.append(f"<div class='dds-upscaler-msg'>… and {len(plans) - MAX_SCAN_ROWS} more</div>")
     return "".join(parts)
 
 
-def run(input_dir, output_dir, show_results, skip_existing, scale, max_size, up_color, up_normal, up_spec,
-        kinds, alpha_mode, separate, renorm, pad, texconv_override):
+def run(input_dir, output_dir, show_results, texconv_override, *values):
     global _owns_state
     _stop.clear()
     try:
         in_root, out_root = resolve_dirs(input_dir, output_dir)
-        settings = build_settings(out_root, skip_existing, scale, max_size, up_color, up_normal, up_spec,
-                                  kinds, alpha_mode, separate, renorm, pad)
+        settings = build_settings(out_root, values)
         texconv = find_texconv(EXT_ROOT, texconv_override)
         if not texconv:
             raise ValueError(f"texconv.exe not found. Put it in {EXT_ROOT} (download it from "
@@ -213,7 +224,7 @@ def run(input_dir, output_dir, show_results, skip_existing, scale, max_size, up_
     plans = plan_all(in_root, settings)
     todo = [p for p in plans if not p.skip_reason]
     reasons = skip_summary(plans)
-    header = (f"<div style='padding:4px 8px'>Found <b>{len(plans)}</b> textures in <code>{esc(in_root)}</code>: "
+    header = (f"<div class='dds-upscaler-msg'>Found <b>{len(plans)}</b> textures in <code>{esc(in_root)}</code>: "
               f"<b>{len(todo)}</b> to upscale → <code>{esc(out_root)}</code></div>")
     if reasons:
         header += table_html(["Skipped because", "Files"], reasons.most_common())
@@ -232,14 +243,12 @@ def run(input_dir, output_dir, show_results, skip_existing, scale, max_size, up_
         processed = counts["done"] + counts["failed"]
         elapsed = time.time() - started
         eta = elapsed / processed * (len(todo) - processed) if processed else 0
-        status = (f"<div style='padding:4px 8px'><b>{processed} / {len(todo)}</b> — done {counts['done']}, "
+        status = (f"<div class='dds-upscaler-msg'><b>{processed} / {len(todo)}</b> — done {counts['done']}, "
                   f"failed {counts['failed']} — elapsed {fmt_time(elapsed)}"
                   + (f", about {fmt_time(eta)} left" if processed and processed < len(todo) else "") + "</div>")
         if current:
-            status += f"<div style='padding:0 8px;opacity:.75'>Working on <code>{esc(current)}</code>…</div>"
-        log_html = "".join(lines[:MAX_LOG_LINES])
-        return (header + status +
-                f"<div style='padding:4px 8px;font-family:monospace;font-size:85%;max-height:45vh;overflow-y:auto'>{log_html}</div>")
+            status += f"<div class='dds-upscaler-msg dds-upscaler-current'>Working on <code>{esc(current)}</code>…</div>"
+        return header + status + f"<div class='dds-upscaler-log'>{''.join(lines[:MAX_LOG_LINES])}</div>"
 
     yield [], render(todo[0].rel.as_posix())
 
@@ -265,8 +274,8 @@ def run(input_dir, output_dir, show_results, skip_existing, scale, max_size, up_
                     shared.state.end()
 
         counts[result.status] += 1
-        color = {"done": "inherit", "failed": "var(--error-text-color, #e5484d)"}.get(result.status, "inherit")
-        lines.insert(0, f"<div style='color:{color}'>[{i}/{len(todo)}] {esc(name)}: {esc(result.status)} — {esc(result.message)}</div>")
+        cls = " class='dds-upscaler-error'" if result.status == "failed" else ""
+        lines.insert(0, f"<div{cls}>[{i}/{len(todo)}] {esc(name)}: {esc(result.status)} — {esc(result.message)}</div>")
         log(f"[{i}/{len(todo)}] {name}: {result.status} - {result.message}")
 
         if result.status == "done" and show_results and result.preview is not None:
@@ -295,6 +304,12 @@ def stop():
             shared.state.interrupt()
 
 
+def refresh_upscalers():
+    modelloader.load_upscalers()
+    names = upscaler_names()
+    return [gr.update(choices=names) for _ in TEXTURE_TYPES]
+
+
 def open_output(input_dir, output_dir):
     try:
         _, out_root = resolve_dirs(input_dir, output_dir)
@@ -317,67 +332,100 @@ def open_output(input_dir, output_dir):
 def on_ui_tabs():
     names = upscaler_names()
     default = default_upscaler(names)
+    upscalers = {}
+    enabled = {}
+    refresh_buttons = []
 
     with gr.Blocks(analytics_enabled=False) as tab:
-        with gr.Row(equal_height=False):
+        with ResizeHandleRow(equal_height=False, variant="compact"):
             with gr.Column(variant="compact"):
-                input_dir = gr.Textbox(label="Input directory", elem_id=f"{TAB_ID}_input_dir", **shared.hide_dirs,
-                                       placeholder="Folder with .dds files, searched recursively, e.g. D:\\Mods\\MyMod\\Textures")
-                output_dir = gr.Textbox(label="Output directory", elem_id=f"{TAB_ID}_output_dir", **shared.hide_dirs,
-                                        placeholder="Leave blank to use '<input directory>_upscaled'. The folder structure is kept.")
-                with gr.Row():
-                    show_results = gr.Checkbox(label="Show result images", value=True, elem_id=f"{TAB_ID}_show_results")
-                    skip_existing = gr.Checkbox(label="Skip textures already in the output folder", value=True,
-                                                elem_id=f"{TAB_ID}_skip_existing")
+                with gr.Tabs(elem_id=f"mode_{TAB_ID}"):
+                    with gr.TabItem("Batch from Directory", id="batch_from_directory", elem_id=f"{TAB_ID}_batch_directory_tab"):
+                        input_dir = gr.Textbox(label="Input directory", **shared.hide_dirs, elem_id=f"{TAB_ID}_input_dir",
+                                               placeholder="A folder of .dds textures (subfolders included), e.g. D:\\Mods\\MyMod\\Textures")
+                        output_dir = gr.Textbox(label="Output directory", **shared.hide_dirs, elem_id=f"{TAB_ID}_output_dir",
+                                                placeholder="Leave blank to save to '<input directory>_upscaled'. Subfolders are kept.")
+                        with FormRow():
+                            show_results = gr.Checkbox(label="Show result images", value=True, elem_id=f"{TAB_ID}_show_results")
+                            skip_existing = gr.Checkbox(label="Skip textures already in the output directory", value=True,
+                                                        elem_id=f"{TAB_ID}_skip_existing")
 
                 with gr.Row():
-                    scale = gr.Radio(label="Scale by", choices=["2x", "4x"], value="2x", elem_id=f"{TAB_ID}_scale")
-                    max_size = gr.Dropdown(label="Max texture size", choices=["1024", "2048", "4096", "8192"],
-                                           value="4096", elem_id=f"{TAB_ID}_max_size")
+                    with gr.Accordion("Upscale", open=True, elem_id=f"{TAB_ID}_upscale"):
+                        with FormRow():
+                            scale = gr.Radio(label="Scale by", choices=["2x", "4x"], value="2x", elem_id=f"{TAB_ID}_scale")
+                            max_size = gr.Dropdown(label="Max texture size", choices=["1024", "2048", "4096", "8192"],
+                                                   value="4096", elem_id=f"{TAB_ID}_max_size")
+                        with FormRow():
+                            alpha_mode = gr.Radio(label="Alpha channel", choices=["Lanczos", "Upscaler model"], value="Lanczos",
+                                                  elem_id=f"{TAB_ID}_alpha_mode")
+
+                for kind, title in TEXTURE_TYPES:
+                    with gr.Row():
+                        with InputAccordion(True, label=title, elem_id=f"{TAB_ID}_{kind}") as enabled[kind]:
+                            with FormRow():
+                                upscalers[kind] = gr.Dropdown(label="Upscaler", choices=names, value=default,
+                                                              elem_id=f"{TAB_ID}_{kind}_upscaler")
+                                refresh_buttons.append(ToolButton(ui_common.refresh_symbol, elem_id=f"{TAB_ID}_{kind}_refresh",
+                                                                  tooltip="Refresh the upscaler list"))
+                            if kind == "normal":
+                                renormalize = gr.Checkbox(label="Renormalize after upscaling", value=True,
+                                                          elem_id=f"{TAB_ID}_renormalize")
+                            elif kind == "specular":
+                                separate = gr.Checkbox(label="Upscale specular (red) and gloss (green) separately", value=True,
+                                                       elem_id=f"{TAB_ID}_separate_channels")
 
                 with gr.Row():
-                    up_color = gr.Dropdown(label="Upscaler: diffuse & other", choices=names, value=default,
-                                           elem_id=f"{TAB_ID}_upscaler_color")
-                    up_normal = gr.Dropdown(label="Upscaler: normal maps (_n)", choices=names, value=default,
-                                            elem_id=f"{TAB_ID}_upscaler_normal")
-                    up_spec = gr.Dropdown(label="Upscaler: specular maps (_s)", choices=names, value=default,
-                                          elem_id=f"{TAB_ID}_upscaler_specular")
-                    ui_common.create_refresh_button([up_color, up_normal, up_spec], modelloader.load_upscalers,
-                                                    lambda: {"choices": upscaler_names()}, f"{TAB_ID}_refresh_upscalers")
-
-                kinds = gr.CheckboxGroup(label="Texture types", choices=list(KIND_LABELS), value=list(KIND_LABELS),
-                                         elem_id=f"{TAB_ID}_kinds")
-
-                with gr.Accordion("Advanced", open=False):
-                    alpha_mode = gr.Radio(label="Alpha channel", choices=["Lanczos", "Upscaler model"], value="Lanczos",
-                                          elem_id=f"{TAB_ID}_alpha_mode")
-                    separate = gr.Checkbox(label="Upscale one/two-channel data maps (BC4, BC5 specular) one channel at a time",
-                                           value=True, elem_id=f"{TAB_ID}_separate_channels")
-                    renorm = gr.Checkbox(label="Renormalize normal maps after upscaling", value=True,
-                                         elem_id=f"{TAB_ID}_renormalize")
-                    pad = gr.Slider(label="Seam padding in pixels (wraps around, keeps tiling textures seamless)",
-                                    minimum=0, maximum=128, step=8, value=32, elem_id=f"{TAB_ID}_pad")
-                    texconv_path = gr.Textbox(label="texconv path", elem_id=f"{TAB_ID}_texconv",
-                                              placeholder=f"Leave blank to use texconv.exe from {EXT_ROOT} or PATH")
+                    with gr.Accordion("Advanced", open=False, elem_id=f"{TAB_ID}_advanced"):
+                        pad = gr.Slider(label="Seam padding (px)", minimum=0, maximum=128, step=8, value=32, elem_id=f"{TAB_ID}_pad")
+                        texconv_path = gr.Textbox(label="texconv path", elem_id=f"{TAB_ID}_texconv",
+                                                  placeholder=f"Leave blank to use texconv.exe from {EXT_ROOT}")
 
             with gr.Column():
-                with gr.Row():
-                    scan_button = gr.Button("Scan", elem_id=f"{TAB_ID}_scan")
-                    run_button = gr.Button("Upscale", variant="primary", elem_id=f"{TAB_ID}_run")
-                    stop_button = gr.Button("Stop", variant="stop", elem_id=f"{TAB_ID}_stop")
-                    open_button = ToolButton(ui_common.folder_symbol, elem_id=f"{TAB_ID}_open_folder",
-                                             visible=not shared.cmd_opts.hide_ui_dir_config,
-                                             tooltip="Open output directory")
-                gallery = gr.Gallery(label="Results", show_label=False, elem_id=f"{TAB_ID}_gallery",
-                                     columns=4, height=480, object_fit="contain")
-                status = gr.HTML(elem_id=f"{TAB_ID}_status",
-                                 value=message_html("Press Scan to see what's in a folder, or Upscale to start."))
+                with gr.Row(elem_id=f"{TAB_ID}_generate_box", elem_classes=["generate-box", "generate-box-compact"]):
+                    scan_button = gr.Button("Scan", elem_id=f"{TAB_ID}_scan", scale=1,
+                                            tooltip="List the textures in the input directory and what will happen to each. Changes nothing.")
+                    run_button = gr.Button("Upscale", variant="primary", elem_id=f"{TAB_ID}_generate", scale=4)
+                    stop_button = gr.Button("Stop", elem_id=f"{TAB_ID}_stop", scale=4, visible=False,
+                                            tooltip="Stop after discarding the texture in progress")
 
-        common = [skip_existing, scale, max_size, up_color, up_normal, up_spec, kinds, alpha_mode, separate, renorm, pad]
-        scan_button.click(fn=scan, inputs=[input_dir, output_dir, *common], outputs=[status])
-        run_button.click(fn=run, inputs=[input_dir, output_dir, show_results, *common, texconv_path],
-                         outputs=[gallery, status], show_progress="minimal")
+                with gr.Column(elem_id=f"{TAB_ID}_results"):
+                    with gr.Column(variant="panel", elem_id=f"{TAB_ID}_results_panel"):
+                        with gr.Group(elem_id=f"{TAB_ID}_gallery_container"):
+                            gallery = gr.Gallery(label="Output", show_label=False, elem_id=f"{TAB_ID}_gallery", columns=4,
+                                                 preview=True, height=getattr(shared.opts, "gallery_height", None) or None,
+                                                 interactive=False, object_fit="contain")
+                        with gr.Row(elem_id=f"image_buttons_{TAB_ID}", elem_classes="image-buttons"):
+                            open_button = ToolButton(ui_common.folder_symbol, elem_id=f"{TAB_ID}_open_folder",
+                                                     visible=not shared.cmd_opts.hide_ui_dir_config,
+                                                     tooltip="Open the output directory.")
+                        status = gr.HTML(elem_id=f"html_log_{TAB_ID}",
+                                         value=message_html("Press Scan to see what's in a folder, or Upscale to start."))
+
+        settings_inputs = [
+            skip_existing, scale, max_size, alpha_mode,
+            *(enabled[kind] for kind, _ in TEXTURE_TYPES),
+            *(upscalers[kind] for kind, _ in TEXTURE_TYPES),
+            renormalize, separate, pad,
+        ]
+        assert len(settings_inputs) == len(SETTING_NAMES)
+
+        scan_button.click(fn=scan, inputs=[input_dir, output_dir, *settings_inputs], outputs=[status])
+
+        run_button.click(
+            fn=lambda: (gr.update(visible=False), gr.update(visible=True)),
+            inputs=[], outputs=[run_button, stop_button], queue=False, show_progress="hidden",
+        ).then(
+            fn=run, inputs=[input_dir, output_dir, show_results, texconv_path, *settings_inputs],
+            outputs=[gallery, status], show_progress="minimal",
+        ).then(
+            fn=lambda: (gr.update(visible=True), gr.update(visible=False)),
+            inputs=[], outputs=[run_button, stop_button], queue=False, show_progress="hidden",
+        )
         stop_button.click(fn=stop, inputs=[], outputs=[], queue=False)
+        upscaler_dropdowns = [upscalers[kind] for kind, _ in TEXTURE_TYPES]
+        for button in refresh_buttons:
+            button.click(fn=refresh_upscalers, inputs=[], outputs=upscaler_dropdowns, show_progress="hidden")
         open_button.click(fn=open_output, inputs=[input_dir, output_dir], outputs=[])
 
     return [(tab, "DDS Upscaler", TAB_ID)]

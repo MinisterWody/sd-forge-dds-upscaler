@@ -33,9 +33,10 @@ class Settings:
     out_root: Path
     scale: int = 2
     max_size: int = 4096
-    upscaler_color: str = "Lanczos"
+    upscaler_color: str = "Lanczos"            # diffuse (_d)
     upscaler_normal: str = "Lanczos"
     upscaler_specular: str = "Lanczos"
+    upscaler_other: Optional[str] = None       # textures without a known suffix; None = same as diffuse
     kinds: frozenset = frozenset(KINDS)
     alpha_mode: str = "lanczos"        # "lanczos" or "model"
     separate_channels: bool = True     # upscale 1-2 channel data maps channel by channel
@@ -48,6 +49,8 @@ class Settings:
             return self.upscaler_normal
         if kind == "specular":
             return self.upscaler_specular
+        if kind == "other" and self.upscaler_other:
+            return self.upscaler_other
         return self.upscaler_color
 
 

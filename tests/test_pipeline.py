@@ -247,6 +247,13 @@ def test_texconv_failure_is_reported(tmp_path, texconv):
     assert not plan.out_path.exists()
 
 
+def test_upscaler_per_type():
+    s = pipeline.Settings(out_root=Path("out"), upscaler_color="d", upscaler_normal="n", upscaler_specular="s")
+    assert [s.upscaler_for(k) for k in pipeline.KINDS] == ["d", "n", "s", "d"]
+    s.upscaler_other = "o"
+    assert s.upscaler_for("other") == "o"
+
+
 def test_type_filter_and_texconv_lookup(tmp_path):
     from lib_dds_upscaler.texconv import find_texconv
     tex = make_tree(tmp_path)

@@ -49,12 +49,15 @@ files in `models/ESRGAN`, then press 🔄 next to the upscaler lists.
 
 ## Usage
 
-1. Fill in **Input directory**, e.g. `D:\Mods\MyMod\Textures`. If you leave **Output directory** blank,
-   the output goes to `D:\Mods\MyMod\Textures_upscaled`.
-2. Press **Scan**. It shows every texture's type, format, size and mip count, plus what will happen to it.
+1. On the **Batch from Directory** tab, fill in **Input directory**, e.g. `D:\Mods\MyMod\Textures`.
+   If you leave **Output directory** blank, the output goes to `D:\Mods\MyMod\Textures_upscaled`.
+2. In **Upscale**, pick the scale and the max texture size.
+3. Each texture type has its own section: **Diffuse maps**, **Normal maps**, **Specular maps** and
+   **Other textures**. Each has its own upscaler. Untick a section's checkbox to skip that type.
+4. Press **Scan** to list every texture's type, format, size and mip count, plus what will happen to it.
    Nothing is changed.
-3. Pick the upscalers, the scale and the max size, then press **Upscale**. Progress and an estimate of the
-   time left appear on the right.
+5. Press **Upscale**. Progress and an estimate of the time left appear on the right. While it runs, the
+   button turns into **Stop**.
 
 ### Tips
 
@@ -62,8 +65,9 @@ files in `models/ESRGAN`, then press 🔄 next to the upscaler lists.
   same way the Extras tab does it.
 - Fallout 4 textures above 4K cost a lot of VRAM in-game. **Max texture size 4096** is a sensible limit.
 - texconv compresses BC7 on the GPU. Without a DirectX 11 GPU, BC7 compression is slow.
-- **Advanced** has options for alpha (Lanczos or the model), seam padding, normal renormalization and
-  the texconv path.
+- Alpha is upscaled with Lanczos by default, which keeps cut-out edges clean. To use the model
+  instead, change **Upscale → Alpha channel**.
+- **Advanced** holds the seam padding and the texconv path.
 
 ## Requirements
 
