@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import dataclass, field
+from math import ceil
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -16,7 +17,9 @@ from PIL import Image
 from . import texconv
 from .dds import DDSInfo, read_dds_info, texture_kind
 
-LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+_RESAMPLE = Image.Resampling if hasattr(Image, "Resampling") else Image
+LANCZOS, BICUBIC, BOX = _RESAMPLE.LANCZOS, _RESAMPLE.BICUBIC, _RESAMPLE.BOX
+COLOR_FIX_SCALE = 0.125   # reference size for the colour fix, as a fraction of the source
 
 KINDS = ("diffuse", "normal", "specular", "other")
 PREVIEW_SIZE = 512
@@ -39,6 +42,7 @@ class Settings:
     upscaler_other: Optional[str] = None       # textures without a known suffix; None = same as diffuse
     kinds: frozenset = frozenset(KINDS)
     alpha_mode: str = "lanczos"        # "lanczos" or "model"
+    color_fix: bool = True             # undo the model's tint/brightness drift
     separate_channels: bool = True     # upscale 1-2 channel data maps channel by channel
     renormalize: bool = True
     pad: int = 32
@@ -140,7 +144,32 @@ def _can_hold_alpha(fmt: str) -> bool:
                            "A8_", "B5G5R5A1", "B4G4R4A4"))
 
 
-def upscale_tileable(rgb: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int) -> np.ndarray:
+def _resize_float(channel: np.ndarray, size, resample) -> np.ndarray:
+    return np.asarray(Image.fromarray(channel.astype(np.float32), "F").resize(size, resample))
+
+
+def color_fix(upscaled: np.ndarray, source: np.ndarray, reference_scale: float = COLOR_FIX_SCALE) -> np.ndarray:
+    """Undo an upscaling model's colour/brightness drift.
+
+    Both images are shrunk to a small reference size; the difference between them is the model's
+    low-frequency shift, which gets scaled back up and subtracted. The fine detail the model added
+    is left alone. (The same idea as chaiNNer's "Average Color Fix" node.)
+    """
+    sh, sw = source.shape[:2]
+    uh, uw = upscaled.shape[:2]
+    small = (max(1, ceil(sw * reference_scale)), max(1, ceil(sh * reference_scale)))
+    out = upscaled.astype(np.float32)
+    for c in range(upscaled.shape[2]):
+        # back to the source size first (an exact whole-pixel average), so both images are then
+        # shrunk identically and a model that doesn't drift gets no correction at all
+        at_source_size = _resize_float(upscaled[..., c], (sw, sh), BOX)
+        drift = _resize_float(source[..., c], small, BOX) - _resize_float(at_source_size, small, BOX)
+        out[..., c] += _resize_float(drift, (uw, uh), BICUBIC)
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def upscale_tileable(rgb: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int,
+                     fix_colors: bool = True) -> np.ndarray:
     """Upscale with wrap-around padding so tiling textures get no seams at the edges."""
     h, w = rgb.shape[:2]
     p = max(0, min(pad, h // 2, w // 2))
@@ -149,13 +178,17 @@ def upscale_tileable(rgb: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: 
     full = ((w + 2 * p) * factor, (h + 2 * p) * factor)
     if out.size != full:
         out = out.resize(full, LANCZOS)
+    out = np.asarray(out)
+    if fix_colors:
+        out = color_fix(out, src)   # on the padded image, so the edges are corrected like the middle
     q = p * factor
-    return np.ascontiguousarray(np.asarray(out)[q:q + h * factor, q:q + w * factor])
+    return np.ascontiguousarray(out[q:q + h * factor, q:q + w * factor])
 
 
-def upscale_gray(channel: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int) -> np.ndarray:
+def upscale_gray(channel: np.ndarray, upscale_fn: UpscaleFn, name: str, factor: int, pad: int,
+                 fix_colors: bool = True) -> np.ndarray:
     rgb = np.repeat(channel[..., None], 3, axis=2)
-    up = upscale_tileable(rgb, upscale_fn, name, factor, pad)
+    up = upscale_tileable(rgb, upscale_fn, name, factor, pad, fix_colors)
     return np.round(up.astype(np.float32).mean(axis=2)).astype(np.uint8)
 
 
@@ -206,22 +239,22 @@ def upscale_pixels(rgba: np.ndarray, plan: Plan, s: Settings, upscale_fn: Upscal
         color = np.zeros((H, W, 3), np.uint8)
     elif plan.kind == "normal" and layout in ("rgb", "rg"):
         src = rebuild_z(rgb) if layout == "rg" else rgb
-        color = upscale_tileable(src, upscale_fn, name, factor, s.pad)
+        color = upscale_tileable(src, upscale_fn, name, factor, s.pad, s.color_fix)
         if s.renormalize:
             color = renormalize(color, model_space=plan.path.stem.lower().endswith("_msn"))
     elif layout == "r":
-        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad)
+        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad, s.color_fix)
         color = np.dstack([r, np.zeros_like(r), np.zeros_like(r)])
     elif layout == "rg" and s.separate_channels:
-        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad)
-        g = upscale_gray(rgb[..., 1], upscale_fn, name, factor, s.pad)
+        r = upscale_gray(rgb[..., 0], upscale_fn, name, factor, s.pad, s.color_fix)
+        g = upscale_gray(rgb[..., 1], upscale_fn, name, factor, s.pad, s.color_fix)
         color = np.dstack([r, g, np.zeros_like(r)])
     else:
-        color = upscale_tileable(rgb, upscale_fn, name, factor, s.pad)
+        color = upscale_tileable(rgb, upscale_fn, name, factor, s.pad, s.color_fix)
 
     if has_alpha:
         if s.alpha_mode == "model":
-            a = upscale_gray(alpha, upscale_fn, name, factor, s.pad)
+            a = upscale_gray(alpha, upscale_fn, name, factor, s.pad, s.color_fix)
         else:
             a = np.asarray(Image.fromarray(np.ascontiguousarray(alpha), "L").resize((W, H), LANCZOS))
     else:

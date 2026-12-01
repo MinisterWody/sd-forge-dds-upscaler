@@ -43,7 +43,7 @@ TEXTURE_TYPES = (  # kind, section title
 )
 # order of the settings inputs passed to scan() and run()
 SETTING_NAMES = (
-    "skip_existing", "scale", "max_size", "alpha_mode",
+    "skip_existing", "scale", "max_size", "alpha_mode", "color_fix",
     "diffuse_on", "normal_on", "specular_on", "other_on",
     "up_diffuse", "up_normal", "up_specular", "up_other",
     "renormalize", "separate_channels", "pad",
@@ -122,6 +122,7 @@ def build_settings(out_root, values):
         upscaler_other=v["up_other"],
         kinds=kinds,
         alpha_mode="model" if v["alpha_mode"] == "Upscaler model" else "lanczos",
+        color_fix=bool(v["color_fix"]),
         separate_channels=bool(v["separate_channels"]),
         renormalize=bool(v["renormalize"]),
         pad=int(v["pad"]),
@@ -359,6 +360,9 @@ def on_ui_tabs():
                         with FormRow():
                             alpha_mode = gr.Radio(label="Alpha channel", choices=["Lanczos", "Upscaler model"], value="Lanczos",
                                                   elem_id=f"{TAB_ID}_alpha_mode")
+                            color_fix = gr.Checkbox(label="Keep original colors", value=True, elem_id=f"{TAB_ID}_color_fix",
+                                                    tooltip="Undo the tint/brightness shift some models add (e.g. 4x-UltraSharp) "
+                                                            "by matching the original's colors. The model's detail is kept.")
 
                 for kind, title in TEXTURE_TYPES:
                     with gr.Row():
@@ -403,7 +407,7 @@ def on_ui_tabs():
                                          value=message_html("Press Scan to see what's in a folder, or Upscale to start."))
 
         settings_inputs = [
-            skip_existing, scale, max_size, alpha_mode,
+            skip_existing, scale, max_size, alpha_mode, color_fix,
             *(enabled[kind] for kind, _ in TEXTURE_TYPES),
             *(upscalers[kind] for kind, _ in TEXTURE_TYPES),
             renormalize, separate, pad,

@@ -149,6 +149,35 @@ def test_wrap_padding_is_used_and_cropped():
     assert (out[::2, ::2] == rgb).all()
 
 
+def test_color_fix_removes_model_tint_but_keeps_detail():
+    def tinting_model(img, name, factor):   # sharp upscale that also shifts colour, like some GAN models
+        up = np.asarray(img.resize((img.width * factor, img.height * factor), Image.NEAREST)).astype(np.int16)
+        return Image.fromarray(np.clip(up + (25, 0, -20), 0, 255).astype(np.uint8), "RGB")
+
+    y, x = np.mgrid[0:64, 0:64]
+    src = np.stack([60 + 40 * np.sin(x / 3.0), 120 + 50 * np.cos(y / 4.0), 140 + 30 * np.sin((x + y) / 5.0)], -1)
+    src = np.round(src).astype(np.uint8)
+    plain = upscaled = None
+    for fix in (False, True):
+        out = pipeline.upscale_tileable(src, tinting_model, "m", 2, pad=8, fix_colors=fix)
+        shift = out.reshape(-1, 3).mean(0) - src.reshape(-1, 3).mean(0)
+        if fix:
+            upscaled = out
+            assert np.abs(shift).max() < 1.0, shift            # tint gone
+        else:
+            plain = out
+            assert shift[0] > 20 and shift[2] < -15, shift     # the fake model really tints
+    # detail kept: the fixed result still follows the model's pixel-level structure
+    a = upscaled.astype(np.float32) - upscaled.mean((0, 1))
+    b = plain.astype(np.float32) - plain.mean((0, 1))
+    corr = (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum())
+    assert corr > 0.97, corr
+    # an already-faithful model is left (almost) untouched
+    faithful = pipeline.upscale_tileable(src, lambda im, n, f: im.resize((im.width * f, im.height * f), Image.NEAREST),
+                                         "m", 2, pad=8, fix_colors=True)
+    assert np.abs(faithful.astype(int) - np.repeat(np.repeat(src, 2, 0), 2, 1).astype(int)).mean() < 2.0
+
+
 # --------------------------------------------------------------------------- end to end
 
 def test_batch_end_to_end(tmp_path, texconv):
