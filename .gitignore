@@ -1,0 +1,5 @@
+texconv.exe
+bin/
+*.part
+__pycache__/
+.pytest_cache/
